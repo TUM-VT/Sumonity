@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using UnityEngine;
 using System.IO;
 using System;
+using Newtonsoft.Json;
 
 namespace tumvt.sumounity
 {
@@ -28,6 +29,26 @@ namespace tumvt.sumounity
         public float lookaheadPosY;
         public int stopState;
         public bool isInsideVehicle;
+
+        // Reference path from SumoTraCI: N evenly spaced points, last one == lookaheadPos.
+        // Flat X/Y arrays to match the Python side (SumoVehicle.referencePathX/Y).
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public float[] referencePathX;
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public float[] referencePathY;
+
+        /// <summary>Reference path as 2D points in SUMO/Unity ground-plane coords (x, z).</summary>
+        public Vector2[] GetReferencePath()
+        {
+            if (referencePathX == null || referencePathY == null)
+                return Array.Empty<Vector2>();
+
+            int n = Mathf.Min(referencePathX.Length, referencePathY.Length);
+            var path = new Vector2[n];
+            for (int i = 0; i < n; i++)
+                path[i] = new Vector2(referencePathX[i], referencePathY[i]);
+            return path;
+        }
     }
 
     [System.Serializable]
@@ -509,6 +530,17 @@ namespace tumvt.sumounity
                 throw new InvalidOperationException("There is no sumo object with id: "+id);
             }
             return currentVehicle.stopState;
+        }
+
+        public static Vector2[] GetReferencePath(ref SumoSocketClient sock, string id)
+        {
+            foreach (SerializableVehicle veh in sock.StepInfo.vehicleList)
+            {
+                if (veh.id == id)
+                    return veh.GetReferencePath();
+            }
+            Debug.LogWarning("There is no sumo object with id: " + id);
+            return Array.Empty<Vector2>();
         }
 
      
