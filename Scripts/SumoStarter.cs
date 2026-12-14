@@ -4,15 +4,21 @@ using System.Diagnostics;
 using System.Threading;
 using System.Globalization;
 using System.IO;
+#if UNITY_EDITOR
 using UnityEditor;
+#endif
 
 // © 2024 Johannes Lindner <johannes.lindner@tum.de>
 
 public class SumoStarter : MonoBehaviour
 {
     [Header("Control")]
+#if UNITY_EDITOR
     [SerializeField]
-    DefaultAsset sumoConfigFile;
+    DefaultAsset sumoConfigFile; // editor-only type; its path is kept in sumoConfigAssetPath for builds
+#endif
+    [SerializeField, HideInInspector]
+    string sumoConfigAssetPath;
 
     [SerializeField]
     bool startSumoOnStart = true;
@@ -35,8 +41,18 @@ public class SumoStarter : MonoBehaviour
     {
         string unityWorkspacePath = Path.GetDirectoryName(Application.dataPath);
         markerFilePath = Path.Combine(unityWorkspacePath, "sumo_bridge.pid");
-        sumoConfigPath = AssetDatabase.GetAssetPath(sumoConfigFile);
+#if UNITY_EDITOR
+        sumoConfigAssetPath = sumoConfigFile != null ? AssetDatabase.GetAssetPath(sumoConfigFile) : null;
+#endif
+        sumoConfigPath = sumoConfigAssetPath;
     }
+
+#if UNITY_EDITOR
+    void OnValidate()
+    {
+        sumoConfigAssetPath = sumoConfigFile != null ? AssetDatabase.GetAssetPath(sumoConfigFile) : null;
+    }
+#endif
 
     void Start()
     {
@@ -51,8 +67,8 @@ public class SumoStarter : MonoBehaviour
 
     public void StartSumoThread()
     {
-        if (sumoConfigFile == null)
-        { 
+        if (string.IsNullOrEmpty(sumoConfigPath))
+        {
             UnityEngine.Debug.LogError("[ERROR] SUMO configuration file not assigned in inspector.");
             return;
         }

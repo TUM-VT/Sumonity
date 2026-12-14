@@ -8,17 +8,17 @@ import os, sys
 import traci
 import traci.constants as tc
 import json
-import numpy as np
 import math
+import functools
 
 from include.UtilityFunctions import SocketServerSimple
 from include.UtilityFunctions import SumoVehicle
 from include.UtilityFunctions import TrafficLight
 from include.UtilityFunctions import Junction
 from include.UtilityFunctions import SumoSimulationStepInfo
-from include.path_calculator import find_point_ahead_on_path
+from include.path_calculator import find_reference_path, flatten_and_remove_duplicates
 from include.vehicle_manager import VehicleManager
-from include.simulation_utils import is_valid_json, extract_number, clamp_value
+from include.simulation_utils import is_valid_json, clamp_value
 
 debugWithoutUntiy = False
 
@@ -26,10 +26,22 @@ debugWithoutUntiy = False
 # Set to False if you experience freezing issues
 USE_LOOKUP_CACHE = False  # Disabled - causes blocking during table builds
 
+# Print step timing only every N steps (console output is slow, especially on Windows)
+LOG_EVERY_N_STEPS = 100
+
+# TraCI subscriptions: all variables of an actor arrive in one batch per step
+# instead of one socket round trip per getter call.
+VEHICLE_SUBSCRIPTION_VARS = [tc.VAR_POSITION, tc.VAR_ANGLE, tc.VAR_SPEED, tc.VAR_SIGNALS,
+                             tc.VAR_VEHICLECLASS, tc.VAR_LANE_ID]
+PERSON_SUBSCRIPTION_VARS = [tc.VAR_POSITION, tc.VAR_ANGLE, tc.VAR_SPEED,
+                            tc.VAR_VEHICLECLASS, tc.VAR_VEHICLE]
+
 # Global caches
+# vehicle id -> last known route polyline (used while the vehicle is inside a junction).
+# Entries are removed when the vehicle leaves the simulation.
 globalPreviousPathDict = {}
 
-# Lane shape cache for performance
+# Lane shape cache for performance (bounded by the number of lanes in the network)
 lane_shape_cache = {}
 
 def get_cached_lane_shape(lane_id):
@@ -39,109 +51,78 @@ def get_cached_lane_shape(lane_id):
         lane_shape_cache[lane_id] = traci.lane.getShape(lane_id)
     return lane_shape_cache[lane_id]
 
-def predict_future_position(vehicle_id, minLookaheadDistance, maxLookaheadDistance, pos, junctionIDSet, speed):
+@functools.lru_cache(maxsize=4096)
+def get_route_polyline(lane_route):
+    """Flattened, de-duplicated polyline of a lane route (tuple of lane ids).
+    Lane shapes never change, so the result can be cached; maxsize bounds memory."""
+    return tuple(flatten_and_remove_duplicates([get_cached_lane_shape(l) for l in lane_route]))
+
+def sync_subscriptions(domain, subscribed_ids, variables):
+    """Subscribe new actors of a TraCI domain and forget the ones that left.
+    Returns (current id list, set of ids that left since the last call)."""
+    id_list = domain.getIDList()
+    current = set(id_list)
+    for actor_id in id_list:
+        if actor_id not in subscribed_ids:
+            domain.subscribe(actor_id, variables)
+    left = subscribed_ids - current
+    subscribed_ids.clear()
+    subscribed_ids.update(current)
+    return id_list, left
+
+def predict_future_position(vehicle_id, current_lane, pos, speed, minLookaheadDistance, maxLookaheadDistance, num_points=10):
+    """Returns the reference path: num_points points sampled evenly between the
+    current position and the lookahead point. The last element is the lookahead point."""
     global globalPreviousPathDict
-    current_lane = traci.vehicle.getLaneID(vehicle_id)
 
-    nextLinks = traci.vehicle.getNextLinks(vehicle_id)
-    LaneID = extract_number(current_lane)
-
-    isJunction = None
-    if not(LaneID==None):
-        # Use set lookup for O(1) performance instead of O(n)
-        isJunction = LaneID in junctionIDSet
-
-    if isJunction==None:
+    # Internal (junction) lanes start with ':'. "" means the vehicle is not on a lane
+    # (e.g. teleporting); treat it like a junction and reuse the last path.
+    if current_lane and not current_lane.startswith(":"):
         # The current lane may change as a result of lane changes that can occur locally
-        lanebasedRoute = []
-        lanebasedRoute.append(current_lane)
+        lanebasedRoute = [current_lane]
+        # link = (approachedLane, hasPrio, isOpen, hasFoe, approachedInternal, state, direction, length)
+        for link in traci.vehicle.getNextLinks(vehicle_id):
+            if link[4]:  # empty if the network has no internal links
+                lanebasedRoute.append(link[4])
+            if link[0]:
+                lanebasedRoute.append(link[0])
 
-        for inner_tuple in nextLinks:
-            lanebasedRoute.append(inner_tuple[4])
-            lanebasedRoute.append(inner_tuple[0])
-
-        routeShape = []
-        for lanes in lanebasedRoute:
-            # Use cached lane shapes
-            routeShape.append(get_cached_lane_shape(lanes))
-
-        path = routeShape
+        path = get_route_polyline(tuple(lanebasedRoute))
         globalPreviousPathDict[vehicle_id] = path
     else:
-        # if we are inside a junction. we cannot update as the vehicle does not know its 
-        # next lane in sumo. this is stupid, bus that's how sumo works here. The reasion 
+        # if we are inside a junction. we cannot update as the vehicle does not know its
+        # next lane in sumo. this is stupid, bus that's how sumo works here. The reasion
         # is the getNextLinks Function.
         path = globalPreviousPathDict.get(vehicle_id)
         if path is None:
-            return (0, 0)  # No path available yet
+            return [(0, 0)] * num_points  # No path available yet
 
     current_position = (pos[0],pos[1])
 
     # speed dependent lookahead value, to increase control stability
-    if (speed/3.6)<minLookaheadDistance:
-        lookaheadDistance = minLookaheadDistance
-    else:
-        lookaheadGain = 1
-        lookaheadDistance = (speed/3.6)*lookaheadGain
-
-    lookaheadDistance = clamp_value(lookaheadDistance,minLookaheadDistance,maxLookaheadDistance)
+    # speed is in m/s, so lookaheadGain is the preview time in seconds
+    lookaheadGain = 1.0
+    lookaheadDistance = clamp_value(speed * lookaheadGain, minLookaheadDistance, maxLookaheadDistance)
 
     try:
-        # Use original working method with optimizations
-        point_ahead = find_point_ahead_on_path(path, current_position, lookaheadDistance)
-        return point_ahead
+        return find_reference_path(path, current_position, lookaheadDistance, num_points)
     except ValueError as e:
         print(e)
-        return (0, 0)
+        return [(0, 0)] * num_points
     except Exception as e:
         print(f"Error in predict_future_position for {vehicle_id}: {e}")
-        return (0, 0)
+        return [(0, 0)] * num_points
 
-def calculate_point_ahead(current_pos, heading_degrees, distance, rotation_center=None):
+def calculate_point_ahead(current_pos, sumo_angle_degrees, distance):
     """
-    Calculate point P2 that originates from P1 (current_pos)
-    P1: current_pos (starting point)
-    heading_degrees: the current heading of the object
-    distance: distance to P2
-    returns: tuple (x, y) of P2
+    Point `distance` metres ahead of current_pos along a SUMO heading.
+    SUMO angles are measured clockwise from north (0 = +y, 90 = +x),
+    so the unit direction vector is (sin(angle), cos(angle)).
+    returns: tuple (x, y)
     """
-    if rotation_center is None:
-        rotation_center = current_pos
-        
-    # Convert angle to radians
-    angle_rad = math.radians(heading_degrees)
-    cos_theta = math.cos(angle_rad)
-    sin_theta = math.sin(angle_rad)
-    
-    # 1. Translate P1 to origin
-    p1_translated = (
-        current_pos[0] - rotation_center[0],
-        current_pos[1] - rotation_center[1]
-    )
-    
-    # 2. Rotate P1 to align with coordinate system
-    p1_rotated = (
-        p1_translated[0] * cos_theta - p1_translated[1] * sin_theta,
-        p1_translated[0] * sin_theta + p1_translated[1] * cos_theta
-    )
-    
-    # 3. Calculate P2 relative to rotated P1
-    p2_local = (
-        p1_rotated[0] + distance,  # Move forward by distance
-        p1_rotated[1]
-    )
-    
-    # 4. Rotate back
-    p2_rotated = (
-        p2_local[0] * cos_theta + p2_local[1] * sin_theta,
-        -p2_local[0] * sin_theta + p2_local[1] * cos_theta
-    )
-    
-    # 5. Translate back to world space
-    x = p2_rotated[0] + rotation_center[0]
-    y = p2_rotated[1] + rotation_center[1]
-    
-    return (x, y)
+    angle_rad = math.radians(sumo_angle_degrees)
+    return (current_pos[0] + distance * math.sin(angle_rad),
+            current_pos[1] + distance * math.cos(angle_rad))
 
 def TraciServer(server,sumoCfgPath,dt,use_sumo_gui):
     useWarmStart = False # beta feature, not fully implemented yet
@@ -156,158 +137,178 @@ def TraciServer(server,sumoCfgPath,dt,use_sumo_gui):
 
         
 
-    # Convert to set for O(1) lookup performance
-    junctionIDList = traci.junction.getIDList()
-    junctionIDSet = set()
-    for jid in junctionIDList:
-        # Extract numbers from junction IDs for fast lookup
-        num = extract_number(jid)
-        if num is not None:
-            junctionIDSet.add(num)
-    
     traci.setOrder(0)
 
+    subscribedVehicles = set()
+    subscribedPersons = set()
+
     step = 0
-    while True:
-        start_time = time.time()
-        traci.simulationStep() # Trgger one timestep in the sumo simulation
-        step += 1
-        time.sleep(dt)
+    try:
+        while not server.is_stopped():
+            start_time = time.time()
+            traci.simulationStep() # Trgger one timestep in the sumo simulation
+            step += 1
 
-        simulationTime = traci.simulation.getTime()
+            simulationTime = traci.simulation.getTime()
+
+            # Subscribe newly inserted actors; vehicles that left get their cached path removed
+            vehicleIdList, leftVehicles = sync_subscriptions(traci.vehicle, subscribedVehicles, VEHICLE_SUBSCRIPTION_VARS)
+            personIdList, _ = sync_subscriptions(traci.person, subscribedPersons, PERSON_SUBSCRIPTION_VARS)
+            for vid in leftVehicles:
+                globalPreviousPathDict.pop(vid, None)
+
+            vehicleData = traci.vehicle.getAllSubscriptionResults()
+            personData = traci.person.getAllSubscriptionResults()
 
 
-        # ==============================
-        # Send Data from SUMO to Unity
-        # ==============================
+            # ==============================
+            # Send Data from SUMO to Unity
+            # ==============================
 
-        # ----====Vehicles====----
+            # ----====Vehicles====----
 
-        # do not get confused by the name vehicle list. this should be actor list ;)
-        vehicleList = list()
-        # Get common vehicles
-        idList = traci.vehicle.getIDList()
-        for i in range(0,len(idList)):
-            id = idList[i]
+            # do not get confused by the name vehicle list. this should be actor list ;)
+            vehicleList = list()
+            # Get common vehicles
+            for id in vehicleIdList:
 
-            if id == "bike1":
-                # lookaheadPos = (0,0)
-                continue
+                if id == "bike1":
+                    # lookaheadPos = (0,0)
+                    continue
 
-            pos = traci.vehicle.getPosition(id)
-            rot = traci.vehicle.getAngle(id)
-            rot = rot+180
-            speed = traci.vehicle.getSpeed(id)
-            signals = traci.vehicle.getSignals(id)
-            vehType = traci.vehicle.getVehicleClass(id)
+                values = vehicleData.get(id)
+                if not values:
+                    continue  # no subscription data yet
 
-            # get lookahaed point
-            minLookaheadDistance = 7
-            maxLookaheadDistance = 10
-            lookaheadPos = predict_future_position(id, minLookaheadDistance, maxLookaheadDistance, pos, junctionIDSet, speed)  
+                pos = values[tc.VAR_POSITION]
+                rot = values[tc.VAR_ANGLE]
+                rot = rot+180
+                speed = values[tc.VAR_SPEED]
+                signals = values[tc.VAR_SIGNALS]
+                vehType = values[tc.VAR_VEHICLECLASS]
+                current_lane = values[tc.VAR_LANE_ID]
 
-            isInsideVehicle = False
+                # get lookahaed point
+                minLookaheadDistance = 7
+                maxLookaheadDistance = 10
+                numReferencePoints = 10
+                referencePath = predict_future_position(id, current_lane, pos, speed, minLookaheadDistance, maxLookaheadDistance, numReferencePoints)
+                lookaheadPos = referencePath[-1]  # unchanged behaviour for existing consumers
 
-            stop_state = 0
-            veh = SumoVehicle(id,pos,rot,speed,signals,vehType,lookaheadPos,stop_state, isInsideVehicle)
-            vehicleList.append(veh.__dict__)
-
-        # ----====Persons====----
-        # Get persons/pedestrians
-        idList = traci.person.getIDList()
-        for i in range(0,len(idList)):
-            id = idList[i]
-            pos = traci.person.getPosition(id)
-            rot = traci.person.getAngle(id)
-            rot = rot-90
-            speed = traci.person.getSpeed(id)
-            vehType = traci.person.getVehicleClass(id)
-            signals = -1
-
-            # not valid for car (todo implement pedestrian class)
-            # Check if person is inside a vehicle
-            isInsideVehicle = True
-            if traci.person.getVehicle(id) == "": # returns vehicle id if person is inside a vehicle
                 isInsideVehicle = False
-                
 
-            # Calculate lookahead point based on position and heading
-            
-            # Define lookahead distance
-            lookahead_dist = 2.0  # 2 meters ahead
-            
-            # Calculate lookahead point using trigonometry
-            lookaheadPos = calculate_point_ahead(pos, rot, lookahead_dist)
+                stop_state = 0
+                veh = SumoVehicle(id,pos,rot,speed,signals,vehType,lookaheadPos,stop_state, isInsideVehicle, referencePath)
+                vehicleList.append(veh.__dict__)
 
-            stop_state = 0
-            veh = SumoVehicle(id,pos,rot,speed,signals,vehType,lookaheadPos,stop_state,isInsideVehicle)
-            vehicleList.append(veh.__dict__)
+            # ----====Persons====----
+            # Get persons/pedestrians
+            for id in personIdList:
+                values = personData.get(id)
+                if not values:
+                    continue  # no subscription data yet
+
+                pos = values[tc.VAR_POSITION]
+                rot = values[tc.VAR_ANGLE]
+                rot = rot-90
+                speed = values[tc.VAR_SPEED]
+                vehType = values[tc.VAR_VEHICLECLASS]
+                signals = -1
+
+                # not valid for car (todo implement pedestrian class)
+                # Check if person is inside a vehicle (VAR_VEHICLE is the vehicle id, "" if walking)
+                isInsideVehicle = values[tc.VAR_VEHICLE] != ""
+
+                # Calculate lookahead point based on position and heading
+
+                # Define lookahead distance
+                lookahead_dist = 2.0  # 2 meters ahead
+
+                # Calculate lookahead point along the SUMO heading (not the rotated `rot` sent to Unity)
+                sumoAngle = values[tc.VAR_ANGLE]
+                lookaheadPos = calculate_point_ahead(pos, sumoAngle, lookahead_dist)
+
+                # Reference path: points evenly spaced along the heading up to the lookahead point
+                numReferencePoints = 10
+                referencePath = [calculate_point_ahead(pos, sumoAngle, lookahead_dist * (k + 1) / numReferencePoints)
+                                 for k in range(numReferencePoints)]
+
+                stop_state = 0
+                veh = SumoVehicle(id,pos,rot,speed,signals,vehType,lookaheadPos,stop_state,isInsideVehicle,referencePath)
+                vehicleList.append(veh.__dict__)
 
 
-        # ----====TrafficLights====----
-        # get tls
-        junctionIDList = traci.trafficlight.getIDList()
-        junctionList = list()
-        for junctionID in junctionIDList:
-            tlsStateAllStreams = traci.trafficlight.getRedYellowGreenState(junctionID)
-            controlledLanes = traci.trafficlight.getControlledLanes(junctionID)
-            tlsState = ''
-            armPos = []
-            last_lane = ''
-            for i, lane in enumerate(controlledLanes): #Assumes simple signal plan, no priority left turning etc.
-                if lane[:-2] != last_lane:
-                    last_lane = lane[:-2]
-                    try:
-                        armPos.append(traci.lane.getShape(traci.trafficlight.getControlledLinks(junctionID)[i][0][2])[0])
-                        tlsState += tlsStateAllStreams[i] # tlsState a string with with one Char for each arm
-                    except:
-                        traci.simulation.writeMessage('Cant find lane since pedestrian crossing')
-            tls = TrafficLight(tlsState)
-            jxn = Junction(junctionID,traci.junction.getPosition(junctionID),traci.trafficlight.getPhase(junctionID),tlsState,armPos)
-            junctionList.append(jxn.__dict__)
+            # ----====TrafficLights====----
+            # get tls
+            junctionIDList = traci.trafficlight.getIDList()
+            junctionList = list()
+            for junctionID in junctionIDList:
+                tlsStateAllStreams = traci.trafficlight.getRedYellowGreenState(junctionID)
+                controlledLanes = traci.trafficlight.getControlledLanes(junctionID)
+                tlsState = ''
+                armPos = []
+                last_edge = ''
+                for i, lane in enumerate(controlledLanes): #Assumes simple signal plan, no priority left turning etc.
+                    edge = lane.rsplit("_", 1)[0]  # lane id = <edge id>_<lane index>, index may have >1 digit
+                    if edge != last_edge:
+                        last_edge = edge
+                        try:
+                            armPos.append(traci.lane.getShape(traci.trafficlight.getControlledLinks(junctionID)[i][0][2])[0])
+                            tlsState += tlsStateAllStreams[i] # tlsState a string with with one Char for each arm
+                        except:
+                            traci.simulation.writeMessage('Cant find lane since pedestrian crossing')
+                tls = TrafficLight(tlsState)
+                jxn = Junction(junctionID,traci.junction.getPosition(junctionID),traci.trafficlight.getPhase(junctionID),tlsState,armPos)
+                junctionList.append(jxn.__dict__)
 
 
 
 
-        sumoSimStep = SumoSimulationStepInfo(simulationTime,vehicleList,junctionList).__dict__
-        server.messageToSend = json.dumps(sumoSimStep)
-       
-        # ====================================
-        # Receive Values from SUMO to Unity
-        # ====================================
-        try: 
-            msg = json.loads(server.messageReceived)
-            edgeID = ""
-            laneVal = 1
-            x = msg["positionX"]
-            y = msg["positionY"]
-            angleVal = msg["rotation"]+90
-            keepRouteVal = 2
-            matchThresholdVal = 100
-            traci.vehicle.moveToXY(msg["id"], edgeID, laneVal, x, y, angleVal, keepRoute=keepRouteVal, matchThreshold=matchThresholdVal)
-        except Exception as e:
-            print("Error: ", str(e))
+            sumoSimStep = SumoSimulationStepInfo(simulationTime,vehicleList,junctionList).__dict__
+            server.messageToSend = json.dumps(sumoSimStep)
+
+            # ====================================
+            # Receive Values from SUMO to Unity
+            # ====================================
+            # moveToXY must be applied every step (otherwise SUMO drives the vehicle itself),
+            # so the last received message is re-applied. Skip until Unity sent something.
+            if server.messageReceived:
+                try:
+                    msg = json.loads(server.messageReceived)
+                    edgeID = ""
+                    laneVal = 1
+                    x = msg["positionX"]
+                    y = msg["positionY"]
+                    angleVal = msg["rotation"]+90
+                    keepRouteVal = 2
+                    matchThresholdVal = 100
+                    traci.vehicle.moveToXY(msg["id"], edgeID, laneVal, x, y, angleVal, keepRoute=keepRouteVal, matchThreshold=matchThresholdVal)
+                except Exception as e:
+                    print("Error: ", str(e))
+
+            # Sleep only for the rest of the time step so one loop takes dt
+            execution_time = time.time() - start_time
+            temp_dt = dt - execution_time
+
+            if temp_dt < 0:
+                print(f"Warning: Execution time exceeds the specified time step. temp_dt: {temp_dt}")
+                temp_dt = 0
+
+            if step % LOG_EVERY_N_STEPS == 0:
+                print("Step:", step, "Time:", simulationTime, "Execution Time:", execution_time, "Temp DT:", temp_dt)
+
+            # like time.sleep, but returns immediately when a shutdown is requested
+            server.stop_event.wait(temp_dt)
+    finally:
+        # Always shut SUMO down, also when the loop dies with an exception;
+        # otherwise the sumo process keeps running and holds its port.
+        try:
+            traci.close()
+        except Exception:
             pass
-
-        execution_time = time.time() - start_time
-        temp_dt = dt - execution_time
-        step += 1
-
-        if temp_dt < 0:
-            print(f"Warning: Execution time exceeds the specified time step. temp_dt: {temp_dt}")
-            temp_dt = 0
-
-        print("Step:", step, "Time:", traci.simulation.getTime(), "Execution Time:", execution_time, "Temp DT:", temp_dt)
-        time.sleep(temp_dt)
-
-
-        execution_time = time.time() - start_time
-        print("Total Execution Time:", execution_time)
-
-
-
-    
-    traci.close()
+        # If the simulation ended on its own (or crashed), close the Unity connection too
+        server.stop()
+        print("Simulation stopped.")
 
 def ServerStarted(server):
     if(debugWithoutUntiy):
@@ -315,9 +316,10 @@ def ServerStarted(server):
     else:
         print("Waiting for Unity...")
         while not server.is_connected():
+            if server.is_stopped():
+                return  # shutdown requested before Unity connected
             time.sleep(0.1)
-    thread2 = threading.Thread(target=TraciServer, args=(server, SUMO_CFG_PATH, dt, USE_SUMO_GUI))
-    thread2.start()
+    TraciServer(server, SUMO_CFG_PATH, dt, USE_SUMO_GUI)
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description='SUMO-Unity Bridge Server')
@@ -347,8 +349,20 @@ if __name__ == '__main__':
     server = SocketServerSimple("127.0.0.1", 25001, dt)
     server.messageToSend = "default"
 
-    thread1 = threading.Thread(target=server.start)
+    thread1 = threading.Thread(target=server.start, name="UnitySocket")
     thread1.start()
 
-    thread2 = threading.Thread(target=ServerStarted, args=(server,))
+    thread2 = threading.Thread(target=ServerStarted, args=(server,), name="TraCI")
     thread2.start()
+
+    # Keep the main thread alive so Ctrl+C is received here, then shut both threads down.
+    # join() with a timeout, because a plain join() blocks Ctrl+C on Windows.
+    try:
+        while thread1.is_alive() or thread2.is_alive():
+            thread1.join(0.5)
+            thread2.join(0.5)
+    except KeyboardInterrupt:
+        print("Ctrl+C received, shutting down...")
+        server.stop()
+        thread1.join(5)
+        thread2.join(5)

@@ -1,5 +1,6 @@
 # UtilityFunctions.py
 import socket
+import threading
 import time
 import traci
 
@@ -53,8 +54,10 @@ class SumoVehicle:
     lookaheadPosY = 0
     stopState = 0
     isInsideVehicle = False
-    
-    def __init__(self, _id, _pos, _rot, _speed, _signals, _vehType,_lookaheadPos, _stopState, _isInsideVehicle):
+    referencePathX = []
+    referencePathY = []
+
+    def __init__(self, _id, _pos, _rot, _speed, _signals, _vehType,_lookaheadPos, _stopState, _isInsideVehicle, _referencePath=None):
         self.id = _id
         self.positionX = _pos[0]
         self.positionY = _pos[1]
@@ -66,6 +69,10 @@ class SumoVehicle:
         self.lookaheadPosY = _lookaheadPos[1]
         self.stopState = _stopState
         self.isInsideVehicle = _isInsideVehicle
+        # flat arrays so Unity's JsonUtility can deserialize them (float() strips numpy types)
+        _referencePath = _referencePath or []
+        self.referencePathX = [float(p[0]) for p in _referencePath]
+        self.referencePathY = [float(p[1]) for p in _referencePath]
 
 class SocketServerSimple:
     HOST = "127.0.0.1"
@@ -85,32 +92,73 @@ class SocketServerSimple:
         self.delta = delta
         self.nrListeners = nrListeners
         self.messageSize = messageSize
+        # Set when the server should shut down: Unity disconnected, the simulation
+        # ended, or the user pressed Ctrl+C. Both threads check it.
+        self.stop_event = threading.Event()
 
     def is_connected(self):
         return self.conn is not None
 
+    def is_stopped(self):
+        return self.stop_event.is_set()
+
+    def stop(self):
+        """Ask the server to shut down. Safe to call from any thread, more than once."""
+        self.stop_event.set()
+        conn = self.conn
+        if conn is not None:
+            # unblocks a recv() waiting in the server thread
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def start(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        conn = None
         try:
-            sock.bind((self.HOST,self.PORT))
+            try:
+                sock.bind((self.HOST,self.PORT))
+            except OSError as e:
+                print(f"Could not bind {self.HOST}:{self.PORT}: {e}")
+                return
+
+            sock.listen(self.nrListeners)
+
+            # accept() with a timeout so a stop request is noticed while waiting for Unity
+            sock.settimeout(0.5)
+            while not self.stop_event.is_set():
+                try:
+                    conn, address = sock.accept()
+                    break
+                except socket.timeout:
+                    continue
+            if conn is None:
+                return
+            conn.settimeout(None)  # lockstep send/recv below is blocking
+            self.conn = conn
+            print("Connection from: " + str(address))
+
+            while not self.stop_event.is_set():
+                # Send Data
+                conn.sendall(self.messageToSend.encode("UTF-8"))
+
+                # Receive Data; b"" means Unity closed the connection
+                receivedData = conn.recv(self.messageSize)
+                if not receivedData:
+                    print("Unity disconnected.")
+                    break
+                self.messageReceived = receivedData.decode("UTF-8", errors="replace")
+                time.sleep(self.delta)
         except OSError as e:
-            print(f"OSError: {e}")
-
-        sock.listen(self.nrListeners)
-        conn, address = sock.accept()
-        self.conn = conn
-        print("Connection from: " + str(address))
-
-        while True:
-            # Send Data
-            conn.sendall(self.messageToSend.encode("UTF-8"))
-
-            # Receive Data
-            receivedData = conn.recv(1024).decode("UTF-8")
-            self.messageReceived = receivedData
-            if receivedData is not None:
-                pass
-            time.sleep(self.delta)
-        sock.close()
+            # connection reset / aborted by Unity, or shutdown() from stop()
+            if not self.stop_event.is_set():
+                print(f"Connection to Unity lost: {e}")
+        finally:
+            if conn is not None:
+                conn.close()
+            sock.close()
+            # make sure the simulation thread ends too
+            self.stop_event.set()
 

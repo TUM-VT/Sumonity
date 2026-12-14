@@ -1,48 +1,19 @@
-from typing import List, Tuple
-import numpy as np
+from typing import List, Sequence, Tuple
 import math
 
+# Pure-Python geometry: for 2D points, building numpy arrays per point is several
+# times slower than plain float arithmetic, and these functions run for every
+# vehicle on every simulation step.
 
-def calculate_distance(point1: Tuple[float, float], point2: Tuple[float, float]) -> float:
+Point = Tuple[float, float]
+
+
+def calculate_distance(point1: Point, point2: Point) -> float:
     """Calculate the Euclidean distance between two points."""
-    return math.sqrt((point1[0] - point2[0]) ** 2 + (point1[1] - point2[1]) ** 2)
+    return math.hypot(point1[0] - point2[0], point1[1] - point2[1])
 
-def closest_points(point_list: List[List[Tuple[float, float]]], dynamic_point: Tuple[float, float]) -> List[Tuple[float, float]]:
-    """Find the two closest points from a list to a given point."""
-    flattened_points = [point for sublist in point_list for point in sublist]
-    distances = [np.linalg.norm(np.array(point) - np.array(dynamic_point)) for point in flattened_points]
-    closest_indices = np.argsort(distances)[:2]
-    closest_indices.sort()
-    return [flattened_points[i] for i in closest_indices]
 
-def remove_duplicates(point_list: List[List[Tuple[float, float]]]) -> List[List[Tuple[float, float]]]:
-    """Remove duplicate points while preserving sublist structure."""
-    unique_points = set()
-    new_list = []
-    for sublist in point_list:
-        new_sublist = []
-        for point in sublist:
-            if point not in unique_points:
-                unique_points.add(point)
-                new_sublist.append(point)
-        if new_sublist:
-            new_list.append(new_sublist)
-    return new_list
-
-def remove_before_point(point_list: List[List[Tuple[float, float]]], search_point: Tuple[float, float]) -> List[List[Tuple[float, float]]]:
-    """Remove all points before a given point in the list."""
-    found = False
-    new_list = []
-    for point in point_list:
-        if found:
-            new_list.append(point)
-        else:
-            if point == search_point:
-                found = True
-                new_list.append(point)
-    return new_list
-
-def flatten_and_remove_duplicates(point_list: List[List[Tuple[float, float]]]) -> List[Tuple[float, float]]:
+def flatten_and_remove_duplicates(point_list: List[List[Point]]) -> List[Point]:
     """Flatten a list of lists of points and remove duplicates."""
     unique_points = set()
     flattened_points = []
@@ -53,48 +24,101 @@ def flatten_and_remove_duplicates(point_list: List[List[Tuple[float, float]]]) -
                 flattened_points.append(point)
     return flattened_points
 
-def closest_segment_point_ahead(points: List[Tuple[float, float]], position: Tuple[float, float]) -> Tuple[float, float]:
-    """Find the closest point ahead on a path segment."""
-    min_distance = float('inf')
-    point_ahead = None
+
+def closest_segment_index(points: Sequence[Point], position: Point) -> int:
+    """Index i of the polyline segment points[i] -> points[i+1] closest to position."""
+    px, py = position
+    min_dist_sq = float('inf')
+    best = 0
     for i in range(len(points) - 1):
-        p1, p2 = np.array(points[i]), np.array(points[i + 1])
-        p = np.array(position)
-        line_vec = p2 - p1
-        point_vec = p - p1
-        line_len = np.linalg.norm(line_vec)
-        line_unitvec = line_vec / line_len
-        point_vec_scaled = point_vec / line_len
-        t = np.dot(line_unitvec, point_vec_scaled)    
-        t = max(0.0, min(1.0, t))
-        nearest = line_vec * t
-        dist = np.linalg.norm(point_vec - nearest)
-        if dist < min_distance:
-            min_distance = dist
-            point_ahead = (p2[0], p2[1])
-    return point_ahead
+        x1, y1 = points[i]
+        x2, y2 = points[i + 1]
+        dx, dy = x2 - x1, y2 - y1
+        len_sq = dx * dx + dy * dy
+        if len_sq < 1e-18:
+            t = 0.0
+        else:
+            t = ((px - x1) * dx + (py - y1) * dy) / len_sq
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        ex = px - (x1 + t * dx)
+        ey = py - (y1 + t * dy)
+        d_sq = ex * ex + ey * ey
+        if d_sq < min_dist_sq:
+            min_dist_sq = d_sq
+            best = i
+    return best
 
-def find_point_at_distance(point_list: List[Tuple[float, float]], distance: float) -> Tuple[float, float]:
+
+def path_from_position(points: Sequence[Point], position: Point) -> List[Point]:
+    """Polyline starting at position, continuing with the points ahead of it."""
+    if len(points) < 2:
+        return [position] + list(points)
+    i = closest_segment_index(points, position)
+    return [position] + list(points[i + 1:])
+
+
+def find_point_at_distance(point_list: Sequence[Point], distance: float) -> Point:
     """Find a point at a specific distance along a path."""
-    running_total = 0
-    prev_point = point_list[0]
-    for point in point_list[1:]:
-        segment_length = np.linalg.norm(np.array(point) - np.array(prev_point))
-        if running_total + segment_length >= distance:
-            excess_distance = distance - running_total
-            direction_vector = np.array(point) - np.array(prev_point)
-            unit_vector = direction_vector / np.linalg.norm(direction_vector)
-            exact_point = np.array(prev_point) + unit_vector * excess_distance
-            return tuple(exact_point)
+    running_total = 0.0
+    prev_x, prev_y = point_list[0]
+    for x, y in point_list[1:]:
+        segment_length = math.hypot(x - prev_x, y - prev_y)
+        if segment_length > 1e-9 and running_total + segment_length >= distance:
+            s = (distance - running_total) / segment_length
+            return (prev_x + s * (x - prev_x), prev_y + s * (y - prev_y))
         running_total += segment_length
-        prev_point = point
-    return point_list[-1]
+        prev_x, prev_y = x, y
+    return tuple(point_list[-1])
 
-def find_point_ahead_on_path(path: List[List[Tuple[float, float]]], current_position: Tuple[float, float], distance_ahead: float) -> Tuple[float, float]:
-    """Find a point on the path that is a certain distance ahead of the current position."""
-    path = flatten_and_remove_duplicates(path)
-    segment_point_ahead = closest_segment_point_ahead(path, current_position)
-    updated_path = remove_before_point(path, segment_point_ahead)
-    updated_path.insert(0, current_position)
-    return find_point_at_distance(updated_path, distance_ahead) 
 
+def sample_points_along_path(point_list: Sequence[Point],
+                             total_distance: float,
+                             num_points: int) -> List[Point]:
+    """Sample num_points evenly spaced (by arc length) points in (0, total_distance].
+    The last point equals find_point_at_distance(point_list, total_distance)."""
+    if num_points < 1:
+        return []
+    if len(point_list) < 2:
+        return [tuple(point_list[-1])] * num_points
+
+    samples = []
+    t_idx = 0
+    target = total_distance / num_points
+    running_total = 0.0
+
+    for (x0, y0), (x1, y1) in zip(point_list[:-1], point_list[1:]):
+        seg_len = math.hypot(x1 - x0, y1 - y0)
+        if seg_len < 1e-9:
+            continue
+        # emit every target distance that falls inside this segment
+        while t_idx < num_points and target <= running_total + seg_len:
+            s = (target - running_total) / seg_len
+            samples.append((x0 + s * (x1 - x0), y0 + s * (y1 - y0)))
+            t_idx += 1
+            target = total_distance * (t_idx + 1) / num_points
+        if t_idx >= num_points:
+            break
+        running_total += seg_len
+
+    # path shorter than total_distance: pad with the path end (same as find_point_at_distance)
+    while len(samples) < num_points:
+        samples.append(tuple(point_list[-1]))
+    return samples
+
+
+def find_point_ahead_on_path(path: List[List[Point]], current_position: Point, distance_ahead: float) -> Point:
+    """Find a point on the path that is a certain distance ahead of the current position.
+    path is a list of lane shapes (list of lists of points)."""
+    flat = flatten_and_remove_duplicates(path)
+    return find_point_at_distance(path_from_position(flat, current_position), distance_ahead)
+
+
+def find_reference_path(polyline: Sequence[Point],
+                        current_position: Point,
+                        distance_ahead: float,
+                        num_points: int) -> List[Point]:
+    """Return num_points points sampled evenly between the current position and
+    distance_ahead along the polyline. polyline must already be flattened and
+    de-duplicated (see flatten_and_remove_duplicates)."""
+    return sample_points_along_path(path_from_position(polyline, current_position),
+                                    distance_ahead, num_points)
