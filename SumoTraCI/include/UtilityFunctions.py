@@ -1,5 +1,6 @@
 # UtilityFunctions.py
 import socket
+import struct
 import threading
 import time
 import traci
@@ -74,6 +75,45 @@ class SumoVehicle:
         self.referencePathX = [float(p[0]) for p in _referencePath]
         self.referencePathY = [float(p[1]) for p in _referencePath]
 
+# Message framing: every message in both directions is a 4-byte big-endian
+# unsigned length followed by that many bytes of UTF-8 payload.
+# Must match SocketConnector.cs on the Unity side.
+FRAME_HEADER = struct.Struct("!I")
+MAX_FRAME_SIZE = 64 * 1024 * 1024  # sanity limit; a larger length means the stream is out of sync
+
+
+def send_frame(conn, text):
+    payload = text.encode("UTF-8")
+    conn.sendall(FRAME_HEADER.pack(len(payload)) + payload)
+
+
+def _recv_exact(conn, n):
+    """Reads exactly n bytes. Returns None if the peer closed the connection."""
+    buf = bytearray(n)
+    view = memoryview(buf)
+    received = 0
+    while received < n:
+        count = conn.recv_into(view[received:], n - received)
+        if count == 0:
+            return None
+        received += count
+    return bytes(buf)
+
+
+def recv_frame(conn):
+    """Reads one framed message. Returns None if the peer closed the connection."""
+    header = _recv_exact(conn, FRAME_HEADER.size)
+    if header is None:
+        return None
+    (length,) = FRAME_HEADER.unpack(header)
+    if length > MAX_FRAME_SIZE:
+        raise OSError(f"Frame length {length} exceeds limit, stream out of sync")
+    payload = _recv_exact(conn, length)
+    if payload is None:
+        return None
+    return payload.decode("UTF-8", errors="replace")
+
+
 class SocketServerSimple:
     HOST = "127.0.0.1"
     PORT = 25001
@@ -142,14 +182,14 @@ class SocketServerSimple:
 
             while not self.stop_event.is_set():
                 # Send Data
-                conn.sendall(self.messageToSend.encode("UTF-8"))
+                send_frame(conn, self.messageToSend)
 
-                # Receive Data; b"" means Unity closed the connection
-                receivedData = conn.recv(self.messageSize)
-                if not receivedData:
+                # Receive Data; None means Unity closed the connection
+                receivedData = recv_frame(conn)
+                if receivedData is None:
                     print("Unity disconnected.")
                     break
-                self.messageReceived = receivedData.decode("UTF-8", errors="replace")
+                self.messageReceived = receivedData
                 time.sleep(self.delta)
         except OSError as e:
             # connection reset / aborted by Unity, or shutdown() from stop()

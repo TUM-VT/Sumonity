@@ -61,59 +61,80 @@ namespace tumvt.sumounity
             client = new TcpClient();
             client.Connect(connectionIP, connectionPort);
 
+            networkStream = client.GetStream();
+
             isRunning = true;
-            while (isRunning)
+            try
             {
-                SendAndReceiveData();
+                while (isRunning)
+                {
+                    SendAndReceiveData();
+                }
             }
-            listener.Stop();
+            catch (System.IO.IOException ex)
+            {
+                // SUMO closed the connection or the stream is out of sync
+                Debug.LogWarning("Connection to SUMO closed: " + ex.Message);
+            }
+            finally
+            {
+                isRunning = false;
+                client.Close();
+            }
         }
+
+        // ======================
+        //    Message Framing
+        // ======================
+        // Every message in both directions is a 4-byte big-endian unsigned length
+        // followed by that many bytes of UTF-8 payload.
+        // Must match send_frame/recv_frame in SumoTraCI/include/UtilityFunctions.py.
+        const int MaxFrameSize = 64 * 1024 * 1024; // larger length means the stream is out of sync
+
+        readonly byte[] _headerBuffer = new byte[4];
+        byte[] _payloadBuffer = new byte[64 * 1024];
 
         void SendAndReceiveData()
         {
-            try
-            {
-                networkStream = client.GetStream();
-                byte[] buffer = new byte[client.ReceiveBufferSize];
+            // ======================
+            //      Receive Data
+            // ======================
+            ReadExact(_headerBuffer, 4);
+            int length = (_headerBuffer[0] << 24) | (_headerBuffer[1] << 16) | (_headerBuffer[2] << 8) | _headerBuffer[3];
+            if (length < 0 || length > MaxFrameSize)
+                throw new System.IO.IOException("Invalid frame length " + length + ", stream out of sync");
 
-                // ======================
-                //      Receive Data
-                // ====================== 
-                        
-                try
-                {
-                    int bytesRead = networkStream.Read(buffer, 0, client.ReceiveBufferSize); //Getting data in Bytes from Python
-                    string dataReceived = Encoding.UTF8.GetString(buffer, 0, bytesRead); //Converting byte data to string
-                    
-                    if (dataReceived != null)
-                    {
-                        ProcessReceivedData();
-                        messageReceived = dataReceived;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogWarning("An error occurred while reading data from the network stream: " + ex.Message);
-                }
+            if (_payloadBuffer.Length < length)
+                _payloadBuffer = new byte[Math.Max(length, _payloadBuffer.Length * 2)];
 
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning("An error occurred while receiving data: " + ex.Message);
-            }
+            ReadExact(_payloadBuffer, length);
+            messageReceived = Encoding.UTF8.GetString(_payloadBuffer, 0, length);
 
             // ======================
             //      Send Data
             // ======================
-            messageToSend = string.IsNullOrEmpty(messageToSend) ? "Empty Message" : messageToSend;
-            byte[] myWriteBuffer = Encoding.ASCII.GetBytes(messageToSend); //Converting string to byte data
-            networkStream.Write(myWriteBuffer, 0, myWriteBuffer.Length); //Sending the data in Bytes to Python
+            string toSend = string.IsNullOrEmpty(messageToSend) ? "Empty Message" : messageToSend;
+            byte[] payload = Encoding.UTF8.GetBytes(toSend);
+            byte[] frame = new byte[4 + payload.Length];
+            frame[0] = (byte)(payload.Length >> 24);
+            frame[1] = (byte)(payload.Length >> 16);
+            frame[2] = (byte)(payload.Length >> 8);
+            frame[3] = (byte)payload.Length;
+            Buffer.BlockCopy(payload, 0, frame, 4, payload.Length);
+            networkStream.Write(frame, 0, frame.Length);
         }
 
-
-        void ProcessReceivedData()
+        // Reads exactly count bytes; a single Read may return fewer.
+        void ReadExact(byte[] buffer, int count)
         {
-
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = networkStream.Read(buffer, offset, count - offset);
+                if (read == 0)
+                    throw new System.IO.IOException("Connection closed by SUMO");
+                offset += read;
+            }
         }
     }
 }
